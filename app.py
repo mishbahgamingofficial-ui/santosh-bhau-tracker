@@ -485,7 +485,11 @@ def process_chat_member_update(update, channel_id):
         conn.close()
 
 
+_last_successful_poll = None
+
+
 def _poll_loop():
+    global _last_successful_poll
     channel_id = None
     offset = None
     backoff = 5
@@ -503,6 +507,7 @@ def _poll_loop():
             updates = _tg_api("getUpdates", params, timeout=40)
             if updates is None:
                 raise RuntimeError("getUpdates returned no result")
+            _last_successful_poll = _ts()
             for update in updates:
                 offset = update.get("update_id", 0) + 1
                 try:
@@ -589,6 +594,7 @@ def health():
             "ok": True,
             "channel": TARGET_CHANNEL or None,
             "poller": "running" if _poller_started else "disabled",
+            "last_successful_telegram_poll": _last_successful_poll,
         }
     )
 
