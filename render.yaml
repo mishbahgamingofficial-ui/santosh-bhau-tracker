@@ -1,0 +1,25 @@
+# Render blueprint for the Santosh Bhau join-tracking bot.
+# One service tracks exactly ONE channel. Do NOT point this at the
+# live msgbhejo service or reuse its env vars.
+services:
+  - type: web
+    name: santosh-bhau-tracker
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: TARGET_CHANNEL
+        sync: false
+      - key: FALLBACK_INVITE_URL
+        value: https://t.me/+IYS6w4NAblNmYTM1
+      - key: WELCOME_TEXT
+        sync: false
+      - key: META_PIXEL_ID
+        value: ""
+      - key: META_CAPI_TOKEN
+        sync: false
+      - key: META_EVENT_NAME
+        value: Subscribe
