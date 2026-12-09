@@ -26,9 +26,10 @@ the `hb_` tables keep running untouched.
       `Procfile`, `render.yaml`, `README.md`, `DEPLOY.md`,
       `test_local.py`, `.gitignore`; never commit `tracker.db` or `.venv/`).
 - [ ] Bot **@mishbab_bot** made admin of the Santosh Bhau channel/group
-      with **can_invite_users** permission (needed to approve join
-      requests and to create unique invite links). Without it, joins
-      are not counted and `/track-click` returns the fallback link.
+      with **can_invite_users** permission (needed to create unique
+      invite links). Join requests are approved MANUALLY by a human
+      admin in Telegram — the bot never auto-approves. Without
+      can_invite_users, `/track-click` returns the fallback link.
 - [ ] `TARGET_CHANNEL` known: the channel's @username or numeric chat
       id (e.g. `-100…`). The service resolves it via `getChat` at
       startup — do not guess it.
@@ -131,8 +132,8 @@ bridge between them.
    `https://sigmahub.site/santosh/landing.html?utm_campaign=deploy-test&utm_source=instagram`
 2. Tap the join button — the click should hit `/track-click` and
    redirect to a UNIQUE `https://t.me/+…` link (not the fallback).
-3. Join the channel through that link (the bot approves the request
-   if it is a join-request link).
+3. Join the channel through that link (approve the request MANUALLY
+   in Telegram — the bot no longer auto-approves).
 4. Within ~1 minute, `GET /api/stats` should show
    `total_joins: 1`, `today_joins: 1`, `by_campaign` with
    `deploy-test`, and `recent_events[0]` with your name and

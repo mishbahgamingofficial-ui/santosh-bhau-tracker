@@ -9,10 +9,10 @@ How it works
 ------------
 * A background thread polls Telegram getUpdates (long polling, stdlib
   only) for two update types:
-    - chat_join_request: the bot approves the request (best effort,
-      needs can_invite_users) and records the join. A request that
-      could NOT be approved is NOT counted — a pending request is not
-      membership, so counting it would overcount joins.
+    - chat_join_request: the bot does NOT approve the request — a
+      human admin approves it in Telegram (manual approval). The
+      request alone is never counted; the join is recorded when the
+      chat_member transition arrives (see below).
     - chat_member: old status left/kicked -> new status member (or
       administrator/creator) counts as a join; the reverse counts as
       a leave.
@@ -340,8 +340,8 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
     Attribution: an invite_link that matches a UNIQUE click link
     (is_unique_link=1) attributes the join to that click's campaign/ad
     and marks the click joined. Anything else is organic. One join per
-    user per day (UNIQUE user_id/day/event) so a join-request approval
-    followed by the chat_member transition counts once, not twice.
+    user per day (UNIQUE user_id/day/event), so a repeated update for
+    the same person counts once, not twice.
     """
     ts = _ts()
     day = _today()
@@ -371,8 +371,8 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
         )
         conn.commit()
     except sqlite3.IntegrityError:
-        # Same user already recorded a join today (e.g. the join-request
-        # approval and the chat_member transition for the same person).
+        # Same user already recorded a join today (e.g. a repeated
+        # update for the same person).
         conn.rollback()
         return "duplicate"
     if click is not None:
@@ -420,11 +420,13 @@ def _record_leave(conn, user_id, member_name, invite_link, update_id):
 def process_chat_join_request(update, channel_id):
     """Handle one chat_join_request update.
 
-    The bot approves the request first; only an APPROVED request is
-    recorded as a join. A request that could not be approved (bot not
-    admin, or lacking can_invite_users) is logged and skipped — a
-    pending request is not membership.
-    Returns 'join', 'duplicate', 'not_approved', or None (not our channel).
+    Manual approval: the bot does NOT approve the request and does NOT
+    record a join here. A human admin approves the request in Telegram;
+    the join is recorded when the chat_member transition arrives (see
+    process_chat_member_update), attributed to the invite link the user
+    came through. A pending request is not membership, so counting it
+    would overcount joins.
+    Returns None always (no join is recorded from the request itself).
     """
     jr = update.get("chat_join_request")
     if not isinstance(jr, dict):
@@ -436,27 +438,11 @@ def process_chat_join_request(update, channel_id):
     user_id = user.get("id")
     if user_id is None:
         return None
-    invite = (jr.get("invite_link") or {}).get("invite_link")
-    approved = _tg_api(
-        "approveChatJoinRequest",
-        {"chat_id": channel_id, "user_id": user_id},
-        timeout=15,
+    logging.info(
+        "Join request from user %s awaiting manual approval; not counted",
+        user_id,
     )
-    if approved is not True:
-        logging.warning(
-            "Could not approve join request for user %s (bot may lack "
-            "can_invite_users); not counted as a join",
-            user_id,
-        )
-        return "not_approved"
-    conn = _db_conn()
-    try:
-        return _record_join(
-            conn, user_id, _member_name(user), invite,
-            update.get("update_id"),
-        )
-    finally:
-        conn.close()
+    return None
 
 
 def process_chat_member_update(update, channel_id):

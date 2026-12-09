@@ -8,9 +8,9 @@ contract — but a plain Bot API bot, not a Telethon userbot.
 ## What it does
 
 - Polls Telegram `getUpdates` in a background thread:
-  - `chat_join_request` → approves the request (needs
-    `can_invite_users`) and records the join. A request that could
-    not be approved is NOT counted.
+  - `chat_join_request` → left pending for MANUAL approval by a
+    human admin in Telegram; the bot never approves and never counts
+    a request on its own.
   - `chat_member` → left/kicked → member counts as a join; the
     reverse counts as a leave.
 - `POST /track-click` records a click and issues a UNIQUE invite

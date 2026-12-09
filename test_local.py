@@ -28,7 +28,7 @@ DB_PATH = os.path.join(TMP, "tracker.db")
 # --- stub servers (started before app import, so env can point at them) ---
 capi_posts = []          # bodies POSTed to the CAPI mock
 ingest_posts = []        # bodies POSTed to the ingest mock
-mock_state = {"unique_counter": 0, "deny_approve_for": set()}
+mock_state = {"unique_counter": 0, "deny_approve_for": set(), "approve_calls": 0}
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -95,6 +95,7 @@ def fake_tg_api(method, params, timeout=40):
         n = mock_state["unique_counter"]
         return {"invite_link": f"https://t.me/+UNIQ{n:04d}"}
     if method == "approveChatJoinRequest":
+        mock_state["approve_calls"] += 1
         if params.get("user_id") in mock_state["deny_approve_for"]:
             return None  # bot lacks permission -> request NOT counted
         return True
@@ -284,7 +285,8 @@ check("replayed join update -> duplicate", res == "duplicate", str(res))
 st, r = http("GET", "/api/stats")
 check("total_joins still 1 after replay", r.get("total_joins") == 1, str(r))
 
-# Join-request path: approved -> counted, attributed to camp-b click
+# Join-request path: MANUAL approval — a request alone is never
+# approved and never counted.
 jr = {
     "update_id": 1002,
     "chat_join_request": {
@@ -294,27 +296,30 @@ jr = {
     },
 }
 res = tracker.process_chat_join_request(jr, CHANNEL_ID)
-check("chat_join_request approved -> join", res == "join", str(res))
+check("chat_join_request NOT approved, NOT counted", res is None, str(res))
+check("bot never calls approveChatJoinRequest",
+      mock_state["approve_calls"] == 0, str(mock_state["approve_calls"]))
 st, r = http("GET", "/api/stats")
-check("total_joins=2 after join-request", r.get("total_joins") == 2, str(r))
+check("total_joins still 1 after pending request", r.get("total_joins") == 1, str(r))
+
+# The same user is then approved MANUALLY in Telegram: the chat_member
+# transition records the join once, attributed to the camp-b click.
+res = tracker.process_chat_member_update(
+    member_update(222, "Second User", "left", "member", link_b, 1003), CHANNEL_ID)
+check("manual approval (chat_member) -> join", res == "join", str(res))
+st, r = http("GET", "/api/stats")
+check("total_joins=2 after manual approval", r.get("total_joins") == 2, str(r))
 ev = [e for e in r["recent_events"] if e.get("member_name") == "Second User"]
-check("join-request event campaign=camp-b",
+check("manual-approval event campaign=camp-b",
       ev and ev[0]["campaign"] == "camp-b" and ev[0]["ad"] == "ad-2", str(ev))
 
-# Join-request that cannot be approved -> NOT counted (no overcount)
-mock_state["deny_approve_for"].add(444)
-jr2 = {
-    "update_id": 1003,
-    "chat_join_request": {
-        "chat": {"id": CHANNEL_ID, "title": "Santosh Bhau"},
-        "from": {"id": 444, "first_name": "Denied", "last_name": "User"},
-        "invite_link": {"invite_link": link_b},
-    },
-}
-res = tracker.process_chat_join_request(jr2, CHANNEL_ID)
-check("unapproved join-request -> not_approved", res == "not_approved", str(res))
+# A repeat request from the same user also counts nothing on its own.
+res = tracker.process_chat_join_request(jr, CHANNEL_ID)
+check("repeat join-request still not counted", res is None, str(res))
+check("bot still never calls approveChatJoinRequest",
+      mock_state["approve_calls"] == 0, str(mock_state["approve_calls"]))
 st, r = http("GET", "/api/stats")
-check("total_joins still 2 after denied request", r.get("total_joins") == 2, str(r))
+check("total_joins still 2 after repeat request", r.get("total_joins") == 2, str(r))
 
 # Organic join (no invite link) -> campaign organic, no CAPI
 res = tracker.process_chat_member_update(
