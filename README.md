@@ -9,8 +9,7 @@ contract — but a plain Bot API bot, not a Telethon userbot.
 
 - Polls Telegram `getUpdates` in a background thread:
   - `chat_join_request` → approves the request (needs
-    `can_invite_users`) and records the join. A request that could
-    not be approved is NOT counted.
+    `can_invite_users`). The request itself does not record a join.
   - `chat_member` → left/kicked → member counts as a join; the
     reverse counts as a leave.
 - `POST /track-click` records a click and issues a UNIQUE invite
@@ -22,7 +21,7 @@ contract — but a plain Bot API bot, not a Telethon userbot.
   posts those to the Hostinger ingest endpoint
   (`https://sigmahub.site/santosh/ingest-joins.php`); this service
   never writes to the PHP backend itself.
-- Meta CAPI: a matched join fires one server event (default
+- Meta CAPI: a confirmed, matched join queues one server event (default
   `Subscribe`) — only when `META_PIXEL_ID` and `META_CAPI_TOKEN`
   are both set. Both are empty by default. Organic joins never
   fire CAPI.
