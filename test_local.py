@@ -201,6 +201,7 @@ check("POST /track-click returns UNIQUE link",
 
 st, r = http("POST", "/track-click", {
     "utm_campaign": "camp-b", "utm_content": "ad-2",
+    "fbp": "fb.1.ccc", "fbc": "fb.1.ddd",
 })
 link_b = r.get("invite_link", "")
 check("POST /track-click 2nd unique link",
@@ -245,7 +246,8 @@ check("chat_member join attributed to click", res == "join", str(res))
 st, r = http("GET", "/api/stats")
 check("GET /api/stats 200", st == 200, f"status={st}")
 for field in ("live_members", "total_clicks", "total_joins", "today_clicks",
-              "today_joins", "capi_sent", "by_campaign", "recent_events"):
+              "today_joins", "capi_sent", "lead_sent", "today_leads",
+              "by_campaign", "recent_events"):
     check(f"/api/stats has field {field}", field in r, str(sorted(r)))
 check("stats total_joins=1", r.get("total_joins") == 1, str(r))
 check("stats today_joins=1", r.get("today_joins") == 1, str(r))
@@ -286,7 +288,8 @@ st, r = http("GET", "/api/stats")
 check("total_joins still 1 after replay", r.get("total_joins") == 1, str(r))
 
 # Join-request path: MANUAL approval — a request alone is never
-# approved and never counted.
+# approved and never counted as a join. It DOES fire a request-time
+# CAPI Lead, matched to the click that issued the invite link.
 jr = {
     "update_id": 1002,
     "chat_join_request": {
@@ -296,11 +299,24 @@ jr = {
     },
 }
 res = tracker.process_chat_join_request(jr, CHANNEL_ID)
-check("chat_join_request NOT approved, NOT counted", res is None, str(res))
+check("chat_join_request -> lead (not approved, not counted)", res == "lead", str(res))
 check("bot never calls approveChatJoinRequest",
       mock_state["approve_calls"] == 0, str(mock_state["approve_calls"]))
+check("CAPI 2 POSTs after request Lead", len(capi_posts) == 2, str(len(capi_posts)))
+if len(capi_posts) == 2:
+    path, payload = capi_posts[1]
+    ev1 = (payload.get("data") or [{}])[0]
+    check("Lead event_name=Lead", ev1.get("event_name") == "Lead", str(ev1))
+    want_ext2 = hashlib.sha256(b"tg_222").hexdigest()
+    check("Lead external_id=sha256(tg_222)",
+          ev1.get("user_data", {}).get("external_id") == want_ext2, str(ev1))
+    check("Lead fbp/fbc from camp-b click",
+          ev1.get("user_data", {}).get("fbp") == "fb.1.ccc"
+          and ev1.get("user_data", {}).get("fbc") == "fb.1.ddd", str(ev1))
 st, r = http("GET", "/api/stats")
 check("total_joins still 1 after pending request", r.get("total_joins") == 1, str(r))
+check("stats lead_sent=1 after request", r.get("lead_sent") == 1, str(r))
+check("stats today_leads=1 after request", r.get("today_leads") == 1, str(r))
 
 # The same user is then approved MANUALLY in Telegram: the chat_member
 # transition records the join once, attributed to the camp-b click.
@@ -313,13 +329,15 @@ ev = [e for e in r["recent_events"] if e.get("member_name") == "Second User"]
 check("manual-approval event campaign=camp-b",
       ev and ev[0]["campaign"] == "camp-b" and ev[0]["ad"] == "ad-2", str(ev))
 
-# A repeat request from the same user also counts nothing on its own.
+# A repeat request from the same user fires no second Lead.
 res = tracker.process_chat_join_request(jr, CHANNEL_ID)
-check("repeat join-request still not counted", res is None, str(res))
+check("repeat join-request -> duplicate, no second Lead", res == "duplicate", str(res))
 check("bot still never calls approveChatJoinRequest",
       mock_state["approve_calls"] == 0, str(mock_state["approve_calls"]))
+check("CAPI still 3 POSTs after repeat request", len(capi_posts) == 3, str(len(capi_posts)))
 st, r = http("GET", "/api/stats")
 check("total_joins still 2 after repeat request", r.get("total_joins") == 2, str(r))
+check("stats lead_sent still 1 after repeat request", r.get("lead_sent") == 1, str(r))
 
 # Organic join (no invite link) -> campaign organic, no CAPI
 res = tracker.process_chat_member_update(
@@ -330,7 +348,34 @@ check("total_joins=3 after organic", r.get("total_joins") == 3, str(r))
 ev = [e for e in r["recent_events"] if e.get("member_name") == "Organic User"]
 check("organic event campaign=organic, capi_status=organic",
       ev and ev[0]["campaign"] == "organic" and ev[0]["capi_status"] == "organic", str(ev))
-check("CAPI still 2 POSTs (organic never fires CAPI)", len(capi_posts) == 2, str(len(capi_posts)))
+check("CAPI still 3 POSTs (organic join never fires CAPI)", len(capi_posts) == 3, str(len(capi_posts)))
+
+# Unmatched request (no invite link — e.g. shared/static link):
+# Lead still fires, with only the external_id, no fbp/fbc.
+jr_org = {
+    "update_id": 1007,
+    "chat_join_request": {
+        "chat": {"id": CHANNEL_ID, "title": "Santosh Bhau"},
+        "from": {"id": 444, "first_name": "NoLink", "last_name": "User"},
+    },
+}
+res = tracker.process_chat_join_request(jr_org, CHANNEL_ID)
+check("unmatched join-request -> lead", res == "lead", str(res))
+check("CAPI 4 POSTs after unmatched Lead", len(capi_posts) == 4, str(len(capi_posts)))
+if len(capi_posts) == 4:
+    path, payload = capi_posts[3]
+    ev3 = (payload.get("data") or [{}])[0]
+    check("unmatched Lead event_name=Lead", ev3.get("event_name") == "Lead", str(ev3))
+    want_ext4 = hashlib.sha256(b"tg_444").hexdigest()
+    check("unmatched Lead external_id=sha256(tg_444)",
+          ev3.get("user_data", {}).get("external_id") == want_ext4, str(ev3))
+    check("unmatched Lead has no fbp/fbc",
+          "fbp" not in ev3.get("user_data", {}) and "fbc" not in ev3.get("user_data", {}),
+          str(ev3))
+st, r = http("GET", "/api/stats")
+check("stats lead_sent=2 after unmatched request", r.get("lead_sent") == 2, str(r))
+check("stats today_leads=2 after unmatched request", r.get("today_leads") == 2, str(r))
+check("total_joins still 3 after unmatched request", r.get("total_joins") == 3, str(r))
 
 # Leave
 res = tracker.process_chat_member_update(

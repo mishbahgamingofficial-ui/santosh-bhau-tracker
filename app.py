@@ -11,8 +11,11 @@ How it works
   only) for two update types:
     - chat_join_request: the bot does NOT approve the request — a
       human admin approves it in Telegram (manual approval). The
-      request alone is never counted; the join is recorded when the
-      chat_member transition arrives (see below).
+      request alone is never counted as a join; the join is recorded
+      when the chat_member transition arrives (see below). What the
+      request DOES trigger: a request-time CAPI "Lead" event (see
+      Meta CAPI below), so Meta learns about the request at once
+      instead of waiting for a human approval.
     - chat_member: old status left/kicked -> new status member (or
       administrator/creator) counts as a join; the reverse counts as
       a leave.
@@ -28,6 +31,14 @@ How it works
 * Meta CAPI: a matched join (one with a click row) fires one server
   event (default event name "Subscribe") — ONLY when META_PIXEL_ID
   and META_CAPI_TOKEN are both set. Organic joins never fire CAPI.
+  A join REQUEST fires a separate server event as soon as it arrives
+  (default event name "Lead"): the request's invite link is matched
+  to the click that issued it, and the Lead carries that click's
+  fbp/fbc plus external_id SHA-256 of "tg_<user_id>". A request via
+  a shared/static link has no click to match, so its Lead carries
+  only the external_id. "Subscribe" stays reserved for the actual
+  join after manual approval, so requests that never become members
+  never pollute Subscribe optimisation. One Lead per user per day.
   Both are EMPTY by default; nothing is sent until the agency
   account's Pixel/CAPI are configured.
 
@@ -53,6 +64,9 @@ Config — environment variables ONLY (no secrets in this file):
     META_PIXEL_ID      Meta Pixel / dataset ID (default "", off).
     META_CAPI_TOKEN    Meta Conversions API token (default "", off).
     META_EVENT_NAME    CAPI event name (default "Subscribe").
+    META_LEAD_EVENT_NAME
+                       CAPI event name for a join request (default
+                       "Lead").
     CAPI_BASE_URL      Graph API base (default
                        https://graph.facebook.com/v21.0; test-only
                        override so local tests can point at a mock).
@@ -109,6 +123,7 @@ WELCOME_TEXT = os.environ.get("WELCOME_TEXT", "").strip()
 META_PIXEL_ID = os.environ.get("META_PIXEL_ID", "").strip()
 META_CAPI_TOKEN = os.environ.get("META_CAPI_TOKEN", "").strip()
 META_EVENT_NAME = os.environ.get("META_EVENT_NAME", "Subscribe").strip()
+META_LEAD_EVENT_NAME = os.environ.get("META_LEAD_EVENT_NAME", "Lead").strip()
 # Test-only override for the Conversions API base URL (default is the
 # real Meta Graph API). Lets local tests point the send at a mock server.
 CAPI_BASE_URL = os.environ.get(
@@ -152,6 +167,21 @@ CREATE TABLE IF NOT EXISTS joins (
     capi_status TEXT NOT NULL DEFAULT 'pending',
     update_id INTEGER,
     UNIQUE(user_id, day, event)
+);
+CREATE TABLE IF NOT EXISTS request_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    day TEXT NOT NULL,
+    time TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    member_name TEXT NOT NULL DEFAULT '',
+    campaign TEXT NOT NULL DEFAULT 'organic',
+    ad TEXT NOT NULL DEFAULT 'direct',
+    invite_link TEXT NOT NULL DEFAULT '',
+    click_id TEXT,
+    capi_status TEXT NOT NULL DEFAULT 'pending',
+    update_id INTEGER,
+    UNIQUE(user_id, day)
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -271,12 +301,14 @@ def _member_name(user):
 # ---------------------------------------------------------------------------
 
 
-def _send_capi_join_event(click, user_id):
-    """Send one CAPI server event for a matched join. Returns True/False.
+def _send_capi_event(click, user_id, event_name):
+    """Send one CAPI server event. Returns True/False.
 
-    click is a dict-like row with fbp/fbc/campaign/ad. external_id is
-    SHA-256 of "tg_<user_id>" (same as msgbhejo) — a matching/dedup
-    aid for Meta, not a real identity: we hold no email or phone.
+    click is a dict-like row with fbp/fbc/campaign/ad; an empty dict
+    sends only the external_id (used for requests with no matched
+    click). external_id is SHA-256 of "tg_<user_id>" (same as
+    msgbhejo) — a matching/dedup aid for Meta, not a real identity:
+    we hold no email or phone.
     """
     if not META_PIXEL_ID or not META_CAPI_TOKEN:
         return False
@@ -289,7 +321,7 @@ def _send_capi_join_event(click, user_id):
     body = {
         "data": [
             {
-                "event_name": META_EVENT_NAME,
+                "event_name": event_name,
                 "event_time": int(time.time()),
                 "action_source": "website",
                 "event_source_url": FALLBACK_INVITE_URL,
@@ -306,7 +338,7 @@ def _send_capi_join_event(click, user_id):
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
-        logging.info("Conversions API: %s sent for pixel %s", META_EVENT_NAME, META_PIXEL_ID)
+        logging.info("Conversions API: %s sent for pixel %s", event_name, META_PIXEL_ID)
         return True
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -327,6 +359,16 @@ def _send_capi_join_event(click, user_id):
     except Exception as exc:
         logging.warning("Conversions API send failed: %s", type(exc).__name__)
         return False
+
+
+def _send_capi_join_event(click, user_id):
+    """Send the CAPI event for a matched join (META_EVENT_NAME)."""
+    return _send_capi_event(click, user_id, META_EVENT_NAME)
+
+
+def _send_capi_lead_event(click, user_id):
+    """Send the CAPI event for a join request (META_LEAD_EVENT_NAME)."""
+    return _send_capi_event(click, user_id, META_LEAD_EVENT_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +459,65 @@ def _record_leave(conn, user_id, member_name, invite_link, update_id):
         return "duplicate"
 
 
+def _record_request_lead(conn, user_id, member_name, invite_link, update_id):
+    """Persist one join-request Lead and fire the CAPI Lead event.
+
+    Attribution: the request's invite_link is matched to the UNIQUE
+    click link that issued it (same match as a join, but without the
+    joined=0 filter — a re-request after a leave still belongs to
+    that click). A request via any other link is organic and its Lead
+    carries only the external_id. One Lead per user per day, so a
+    repeat request the same day is a duplicate, not a second event.
+    Returns 'lead' or 'duplicate'. Never records a join and never
+    approves anything.
+    """
+    ts = _ts()
+    day = _today()
+    when = _time()
+    click = None
+    if invite_link:
+        row = conn.execute(
+            "SELECT * FROM clicks WHERE invite_link = ? AND is_unique_link = 1 "
+            "ORDER BY id DESC LIMIT 1",
+            (invite_link,),
+        ).fetchone()
+        if row is not None:
+            click = row
+    campaign = click["campaign"] if click is not None else "organic"
+    ad = click["ad"] if click is not None else "direct"
+    try:
+        cur = conn.execute(
+            "INSERT INTO request_events (ts, day, time, user_id, member_name, "
+            "campaign, ad, invite_link, click_id, capi_status, update_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (
+                ts, day, when, user_id, member_name, campaign, ad,
+                invite_link or "", click["click_id"] if click else None,
+                update_id,
+            ),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        # Same user already requested today — no second Lead.
+        conn.rollback()
+        return "duplicate"
+    # CAPI Lead fires for every first request of the day, matched or
+    # not. The send never raises and never blocks the record: a
+    # failure is logged and the row is marked 'failed'.
+    configured = bool(META_PIXEL_ID and META_CAPI_TOKEN)
+    if not configured:
+        status = "skipped"
+    else:
+        sent = _send_capi_lead_event(dict(click) if click is not None else {}, user_id)
+        status = "sent" if sent else "failed"
+    conn.execute(
+        "UPDATE request_events SET capi_status = ? WHERE id = ?",
+        (status, cur.lastrowid),
+    )
+    conn.commit()
+    return "lead"
+
+
 def process_chat_join_request(update, channel_id):
     """Handle one chat_join_request update.
 
@@ -426,7 +527,13 @@ def process_chat_join_request(update, channel_id):
     process_chat_member_update), attributed to the invite link the user
     came through. A pending request is not membership, so counting it
     would overcount joins.
-    Returns None always (no join is recorded from the request itself).
+
+    What DOES happen here: a request-time CAPI Lead (see
+    _record_request_lead). Meta learns about the request at once,
+    instead of waiting for a human approval, while "Subscribe" stays
+    reserved for the actual join — so requests that never become
+    members never pollute Subscribe optimisation.
+    Returns 'lead', 'duplicate', or None (not our channel / no user).
     """
     jr = update.get("chat_join_request")
     if not isinstance(jr, dict):
@@ -438,11 +545,14 @@ def process_chat_join_request(update, channel_id):
     user_id = user.get("id")
     if user_id is None:
         return None
-    logging.info(
-        "Join request from user %s awaiting manual approval; not counted",
-        user_id,
-    )
-    return None
+    invite = (jr.get("invite_link") or {}).get("invite_link")
+    conn = _db_conn()
+    try:
+        return _record_request_lead(
+            conn, user_id, _member_name(user), invite, update.get("update_id")
+        )
+    finally:
+        conn.close()
 
 
 def process_chat_member_update(update, channel_id):
@@ -671,12 +781,15 @@ def api_stats():
       "live_members": int|null,
       "total_clicks": int, "total_joins": int,
       "today_clicks": int, "today_joins": int,
-      "capi_sent": int,
+      "capi_sent": int, "lead_sent": int, "today_leads": int,
       "by_campaign": [{"campaign": str, "clicks": int, "joins": int}],
       "recent_events": [{"time": "HH:MM:SS", "joined": bool,
                          "member_name": str, "campaign": str,
                          "ad": str, "capi_status": str}]  // latest 50
     }
+    lead_sent counts CAPI Lead events sent for join requests;
+    today_leads counts request events recorded today. Neither counts
+    as a join: recent_events[] still holds joins/leaves only.
     The poller reads recent_events[] and takes joined=true events
     (member_name, time, campaign, ad, capi_status). It exposes NO
     telegram_user_id and NO click_id.
@@ -696,6 +809,12 @@ def api_stats():
     ).fetchone()["c"]
     capi_sent = db.execute(
         "SELECT COUNT(*) c FROM clicks WHERE capi_status = 'sent'"
+    ).fetchone()["c"]
+    lead_sent = db.execute(
+        "SELECT COUNT(*) c FROM request_events WHERE capi_status = 'sent'"
+    ).fetchone()["c"]
+    today_leads = db.execute(
+        "SELECT COUNT(*) c FROM request_events WHERE day = ?", (today,)
     ).fetchone()["c"]
     by_campaign = []
     camp = {}
@@ -735,6 +854,8 @@ def api_stats():
             "today_clicks": today_clicks,
             "today_joins": today_joins,
             "capi_sent": capi_sent,
+            "lead_sent": lead_sent,
+            "today_leads": today_leads,
             "by_campaign": by_campaign,
             "recent_events": recent_events,
         }

@@ -25,7 +25,13 @@ contract — but a plain Bot API bot, not a Telethon userbot.
 - Meta CAPI: a matched join fires one server event (default
   `Subscribe`) — only when `META_PIXEL_ID` and `META_CAPI_TOKEN`
   are both set. Both are empty by default. Organic joins never
-  fire CAPI.
+  fire CAPI. A join request fires a separate server event the
+  moment it arrives (default `Lead`, via `META_LEAD_EVENT_NAME`):
+  the request's invite link is matched to the click that issued
+  it, and the Lead carries that click's fbp/fbc; a request via a
+  shared/static link has no click, so its Lead carries only the
+  external_id. One Lead per user per day. `Subscribe` stays
+  reserved for the actual join after manual approval.
 
 ## Routes
 
@@ -41,7 +47,8 @@ contract — but a plain Bot API bot, not a Telethon userbot.
 `BOT_TOKEN`, `TARGET_CHANNEL`, `FALLBACK_INVITE_URL`,
 `WELCOME_TEXT` (optional), `META_PIXEL_ID` (default ""),
 `META_CAPI_TOKEN` (default ""), `META_EVENT_NAME` (default
-`Subscribe`), `CAPI_BASE_URL`, `DB_PATH`, `PORT`.
+`Subscribe`), `META_LEAD_EVENT_NAME` (default `Lead`),
+`CAPI_BASE_URL`, `DB_PATH`, `PORT`.
 
 ## Local test
 
