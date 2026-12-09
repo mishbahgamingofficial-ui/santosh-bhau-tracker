@@ -158,6 +158,18 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS capi_outbox (
+    join_id INTEGER PRIMARY KEY,
+    click_id TEXT NOT NULL UNIQUE,
+    event_time INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS approved_clicks (
+    user_id INTEGER PRIMARY KEY,
+    invite_link TEXT NOT NULL,
+    approved_at INTEGER NOT NULL
+);
 """
 
 
@@ -271,7 +283,7 @@ def _member_name(user):
 # ---------------------------------------------------------------------------
 
 
-def _send_capi_join_event(click, user_id):
+def _send_capi_join_event(click, user_id, event_time, event_id):
     """Send one CAPI server event for a matched join. Returns True/False.
 
     click is a dict-like row with fbp/fbc/campaign/ad. external_id is
@@ -290,9 +302,10 @@ def _send_capi_join_event(click, user_id):
         "data": [
             {
                 "event_name": META_EVENT_NAME,
-                "event_time": int(time.time()),
+                "event_time": event_time,
+                "event_id": event_id,
                 "action_source": "website",
-                "event_source_url": FALLBACK_INVITE_URL,
+                "event_source_url": "https://sigmahub.site/santosh/landing.html",
                 "user_data": user_data,
             }
         ],
@@ -305,24 +318,14 @@ def _send_capi_join_event(click, user_id):
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            resp.read()
-        logging.info("Conversions API: %s sent for pixel %s", META_EVENT_NAME, META_PIXEL_ID)
+            result = json.load(resp)
+        if result.get("events_received") != 1:
+            logging.warning("Conversions API did not acknowledge event %s", event_id)
+            return False
+        logging.info("Conversions API accepted %s event %s", META_EVENT_NAME, event_id)
         return True
     except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            parsed = json.loads(exc.read().decode("utf-8", "replace"))
-            err = parsed.get("error") or {}
-            message = str(err.get("message", ""))[:500]
-            if META_CAPI_TOKEN and META_CAPI_TOKEN in message:
-                message = message.replace(META_CAPI_TOKEN, "[redacted]")
-            detail = (
-                f" (code={err.get('code')}, "
-                f"subcode={err.get('error_subcode')}, message={message})"
-            )
-        except Exception:
-            detail = ""
-        logging.warning("Conversions API send failed: HTTP %s%s", exc.code, detail)
+        logging.warning("Conversions API send failed: HTTP %s for %s", exc.code, event_id)
         return False
     except Exception as exc:
         logging.warning("Conversions API send failed: %s", type(exc).__name__)
@@ -346,6 +349,20 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
     ts = _ts()
     day = _today()
     when = _time()
+    conn.execute("BEGIN IMMEDIATE")
+    if update_id is not None and conn.execute(
+        "SELECT 1 FROM joins WHERE update_id = ? AND event = 'join'", (update_id,)
+    ).fetchone():
+        conn.rollback()
+        return "duplicate"
+    if not invite_link:
+        approval = conn.execute(
+            "SELECT invite_link FROM approved_clicks WHERE user_id = ? AND approved_at >= ?",
+            (user_id, int(time.time()) - 600),
+        ).fetchone()
+        if approval:
+            invite_link = approval["invite_link"]
+    conn.execute("DELETE FROM approved_clicks WHERE user_id = ?", (user_id,))
     click = None
     if invite_link:
         row = conn.execute(
@@ -369,7 +386,6 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
                 capi_status, update_id,
             ),
         )
-        conn.commit()
     except sqlite3.IntegrityError:
         # Same user already recorded a join today (e.g. the join-request
         # approval and the chat_member transition for the same person).
@@ -380,19 +396,11 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
             "UPDATE clicks SET joined = 1, joined_at = ? WHERE click_id = ?",
             (ts, click["click_id"]),
         )
-        conn.commit()
-        # CAPI fires only for matched joins, once, after the join is stored.
-        sent = _send_capi_join_event(dict(click), user_id)
-        status = "sent" if sent else "failed"
         conn.execute(
-            "UPDATE clicks SET capi_status = ? WHERE click_id = ?",
-            (status, click["click_id"]),
+            "INSERT INTO capi_outbox(join_id, click_id, event_time) VALUES (?, ?, ?)",
+            (cur.lastrowid, click["click_id"], int(time.time())),
         )
-        conn.execute(
-            "UPDATE joins SET capi_status = ? WHERE id = ?",
-            (status, cur.lastrowid),
-        )
-        conn.commit()
+    conn.commit()
     # Welcome DM (best effort, never fatal): the user must have started
     # the bot, otherwise Telegram refuses with 403 and we just log it.
     if WELCOME_TEXT:
@@ -417,14 +425,45 @@ def _record_leave(conn, user_id, member_name, invite_link, update_id):
         return "duplicate"
 
 
+def _deliver_pending_conversions():
+    if not META_PIXEL_ID or not META_CAPI_TOKEN:
+        return
+    conn = _db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT o.*, j.user_id, c.fbp, c.fbc FROM capi_outbox o "
+            "JOIN joins j ON j.id = o.join_id JOIN clicks c ON c.click_id = o.click_id "
+            "WHERE o.next_attempt <= ? ORDER BY o.join_id LIMIT 10",
+            (int(time.time()),),
+        ).fetchall()
+        for row in rows:
+            now = int(time.time())
+            expired = now - row["event_time"] >= 24 * 60 * 60
+            sent = not expired and _send_capi_join_event(
+                dict(row), row["user_id"], row["event_time"], "santosh_" + row["click_id"],
+            )
+            if sent or expired:
+                status = "sent" if sent else "failed"
+                conn.execute("UPDATE clicks SET capi_status = ? WHERE click_id = ?", (status, row["click_id"]))
+                conn.execute("UPDATE joins SET capi_status = ? WHERE id = ?", (status, row["join_id"]))
+                conn.execute("DELETE FROM capi_outbox WHERE join_id = ?", (row["join_id"],))
+            else:
+                attempts = row["attempts"] + 1
+                delay = min(60 * 2 ** min(attempts - 1, 6), 3600)
+                conn.execute(
+                    "UPDATE capi_outbox SET attempts = ?, next_attempt = ? WHERE join_id = ?",
+                    (attempts, now + delay, row["join_id"]),
+                )
+            conn.commit()
+    finally:
+        conn.close()
+
+
 def process_chat_join_request(update, channel_id):
     """Handle one chat_join_request update.
 
-    The bot approves the request first; only an APPROVED request is
-    recorded as a join. A request that could not be approved (bot not
-    admin, or lacking can_invite_users) is logged and skipped — a
-    pending request is not membership.
-    Returns 'join', 'duplicate', 'not_approved', or None (not our channel).
+    Approve the request and leave join recording to chat_member updates.
+    Returns 'approved', 'not_approved', or None (not our channel).
     """
     jr = update.get("chat_join_request")
     if not isinstance(jr, dict):
@@ -436,7 +475,6 @@ def process_chat_join_request(update, channel_id):
     user_id = user.get("id")
     if user_id is None:
         return None
-    invite = (jr.get("invite_link") or {}).get("invite_link")
     approved = _tg_api(
         "approveChatJoinRequest",
         {"chat_id": channel_id, "user_id": user_id},
@@ -449,14 +487,21 @@ def process_chat_join_request(update, channel_id):
             user_id,
         )
         return "not_approved"
-    conn = _db_conn()
-    try:
-        return _record_join(
-            conn, user_id, _member_name(user), invite,
-            update.get("update_id"),
-        )
-    finally:
-        conn.close()
+    invite = (jr.get("invite_link") or {}).get("invite_link")
+    if invite:
+        conn = _db_conn()
+        try:
+            now = int(time.time())
+            conn.execute("DELETE FROM approved_clicks WHERE approved_at < ?", (now - 600,))
+            conn.execute(
+                "INSERT INTO approved_clicks VALUES (?, ?, ?) ON CONFLICT(user_id) "
+                "DO UPDATE SET invite_link = excluded.invite_link, approved_at = excluded.approved_at",
+                (user_id, invite, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return "approved"
 
 
 def process_chat_member_update(update, channel_id):
@@ -505,6 +550,7 @@ def _poll_loop():
     backoff = 5
     while True:
         try:
+            _deliver_pending_conversions()
             if channel_id is None:
                 channel_id = _resolve_channel_id()
                 if channel_id is None:
@@ -518,16 +564,11 @@ def _poll_loop():
             if updates is None:
                 raise RuntimeError("getUpdates returned no result")
             for update in updates:
-                offset = update.get("update_id", 0) + 1
-                try:
-                    if "chat_join_request" in update:
-                        process_chat_join_request(update, channel_id)
-                    elif "chat_member" in update:
-                        process_chat_member_update(update, channel_id)
-                except Exception:
-                    logging.exception(
-                        "Failed to process update %s", update.get("update_id")
-                    )
+                if "chat_join_request" in update:
+                    process_chat_join_request(update, channel_id)
+                elif "chat_member" in update:
+                    process_chat_member_update(update, channel_id)
+                offset = update["update_id"] + 1
             backoff = 5
         except Exception:
             logging.exception("Join poller error; retrying in %ss", backoff)
@@ -674,7 +715,7 @@ def track_click():
         ),
     )
     db.commit()
-    return jsonify({"invite_link": invite_link})
+    return jsonify({"invite_link": invite_link, "click_id": click_id if is_unique else None})
 
 
 @app.route("/api/stats")
@@ -753,6 +794,23 @@ def api_stats():
             "recent_events": recent_events,
         }
     )
+
+
+@app.get("/api/join-feed")
+def join_feed():
+    key = os.environ.get("JOIN_FEED_TOKEN", "").strip()
+    supplied = request.headers.get("Authorization", "")
+    if not key or not secrets.compare_digest(supplied.encode(), ("Bearer " + key).encode()):
+        return jsonify({"error": "unauthorized"}), 401
+    after = request.args.get("after", default=0, type=int)
+    if not 0 <= after < 2**63:
+        return jsonify({"error": "invalid cursor"}), 400
+    rows = get_db().execute(
+        "SELECT id, ts, user_id, campaign, ad, click_id, update_id, capi_status "
+        "FROM joins WHERE id > ? AND event = 'join' ORDER BY id LIMIT 100",
+        (after,),
+    ).fetchall()
+    return jsonify({"events": [dict(row) for row in rows], "next_cursor": rows[-1]["id"] if rows else after})
 
 
 if __name__ == "__main__":
