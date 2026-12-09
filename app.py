@@ -72,6 +72,7 @@ import json
 import logging
 import os
 import secrets
+import re
 import sqlite3
 import threading
 import time
@@ -189,12 +190,75 @@ def _time() -> str:
     return _now().strftime("%H:%M:%S")
 
 
+_TABLES = ("clicks", "joins", "meta", "capi_outbox", "approved_clicks")
+_TABLE_PATTERN = re.compile(r"\b(FROM|JOIN|INTO|UPDATE) (" + "|".join(_TABLES) + r")\b")
+_mysql_initialized = False
+_mysql_init_lock = threading.Lock()
+
+
+def _mysql_statement(sql):
+    sql = _TABLE_PATTERN.sub(lambda m: m[1] + " santosh_tracker_" + m[2], sql)
+    sql = sql.replace("WHERE key =", "WHERE `key` =").replace("meta (key,", "meta (`key`,")
+    sql = sql.replace(
+        "ON CONFLICT(user_id) DO UPDATE SET invite_link = excluded.invite_link, "
+        "approved_at = excluded.approved_at",
+        "ON DUPLICATE KEY UPDATE invite_link = VALUES(invite_link), approved_at = VALUES(approved_at)",
+    ).replace(
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        "ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)",
+    )
+    if "is_unique_link = 1" in sql and "ORDER BY id DESC LIMIT 1" in sql:
+        sql += " FOR UPDATE"
+    return sql.replace("?", "%s")
+
+
+class _MysqlStore:
+    def __init__(self, connection, driver):
+        self.connection = connection
+        self.driver = driver
+
+    def execute(self, sql, args=()):
+        if sql == "BEGIN IMMEDIATE":
+            self.connection.begin()
+            return
+        with self.connection.cursor() as cursor:
+            try:
+                cursor.execute(_mysql_statement(sql), args)
+            except self.driver.err.IntegrityError as exc:
+                if exc.args[0] != 1062:
+                    raise
+                raise sqlite3.IntegrityError("duplicate tracker row") from exc
+            rows = cursor.fetchall() if cursor.description else ()
+            return _QueryResult(rows, cursor.lastrowid)
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
+
+
+class _QueryResult:
+    def __init__(self, rows, lastrowid):
+        self.rows = rows
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.executescript(SCHEMA)
-        g.db.commit()
+        g.db = _db_conn()
     return g.db
 
 
@@ -206,7 +270,39 @@ def close_db(exc):
 
 
 def _db_conn():
-    """Own short-lived connection (poller thread)."""
+    global _mysql_initialized
+    if os.environ.get("TRACKER_MYSQL_HOST"):
+        import pymysql
+
+        conn = pymysql.connect(
+            host=os.environ["TRACKER_MYSQL_HOST"],
+            port=int(os.environ.get("TRACKER_MYSQL_PORT", "3306")),
+            user=os.environ["TRACKER_MYSQL_USER"],
+            password=os.environ["TRACKER_MYSQL_PASSWORD"],
+            database=os.environ["TRACKER_MYSQL_DATABASE"],
+            charset="utf8mb4",
+            cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=5,
+            read_timeout=10,
+            write_timeout=10,
+            ssl_ca=os.environ.get("TRACKER_MYSQL_CA") or None,
+            ssl_verify_cert=True,
+            ssl_verify_identity=True,
+            autocommit=True,
+        )
+        try:
+            with _mysql_init_lock:
+                if not _mysql_initialized:
+                    schema_path = os.path.join(os.path.dirname(__file__), "mysql-schema.sql")
+                    with open(schema_path, encoding="utf-8") as schema, conn.cursor() as cursor:
+                        for statement in schema.read().split(";"):
+                            if statement.strip():
+                                cursor.execute(statement)
+                    _mysql_initialized = True
+        except Exception:
+            conn.close()
+            raise
+        return _MysqlStore(conn, pymysql)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -444,6 +540,7 @@ def _deliver_pending_conversions():
             )
             if sent or expired:
                 status = "sent" if sent else "failed"
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute("UPDATE clicks SET capi_status = ? WHERE click_id = ?", (status, row["click_id"]))
                 conn.execute("UPDATE joins SET capi_status = ? WHERE id = ?", (status, row["join_id"]))
                 conn.execute("DELETE FROM capi_outbox WHERE join_id = ?", (row["join_id"],))
