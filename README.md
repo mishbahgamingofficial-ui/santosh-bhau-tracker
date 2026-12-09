@@ -57,3 +57,13 @@ repo `mishbahgamingofficial-ui/santosh-bhau-tracker`, Python 3,
 Free plan. SQLite wipes on redeploy (free-plan caveat, same as
 msgbhejo); the durable join record lives in Hostinger MySQL via
 the poller.
+
+## Production rollout
+
+Subscribe is queued only on a confirmed Telegram membership transition for a matched unique click. Approval can retain the invite match for ten minutes if the later membership update omits it. The queue marks a delivery sent only after Meta acknowledges one event and reuses the same event ID and timestamp on retry. The SQLite schema changes are additive and do not queue historical joins.
+
+Use one Telegram polling worker and a backed-up persistent SQLite database before cutover. Set `DB_PATH` to the migrated database on durable storage. Keep the same Meta dataset as the landing page and configure the token through the host's secret settings. Use distinct credentials for the Hostinger ingest endpoint and the tracker join feed.
+
+For exact Hostinger attribution, record the returned unique `click_id` with the website tap before navigation, using a request that survives navigation. Use `GET /api/join-feed?after=<cursor>` from the server-side poller with a bearer secret supplied through `JOIN_FEED_TOKEN`. The feed returns ordered confirmed joins and `next_cursor`. Start the new cursor at the verified cutover boundary so existing Hostinger history is preserved. Map each row's stable update identifier and click ID into Hostinger ingestion and advance the cursor only after the corresponding write succeeds. The feed's CAPI status is a snapshot and may still be pending when the join is first ingested.
+
+Verify approval, membership, exact attribution, and retry behavior in staging with mocked Telegram and Meta services. For production observation, check a naturally occurring confirmed join across tracker logs, Hostinger, and Events Manager.
