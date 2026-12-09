@@ -229,7 +229,7 @@ class _MysqlStore:
                     raise
                 raise sqlite3.IntegrityError("duplicate tracker row") from exc
             rows = cursor.fetchall() if cursor.description else ()
-            return _QueryResult(rows, cursor.lastrowid)
+            return _QueryResult(rows, cursor.lastrowid, cursor.rowcount)
 
     def commit(self):
         self.connection.commit()
@@ -242,9 +242,10 @@ class _MysqlStore:
 
 
 class _QueryResult:
-    def __init__(self, rows, lastrowid):
+    def __init__(self, rows, lastrowid, rowcount):
         self.rows = rows
         self.lastrowid = lastrowid
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self.rows[0] if self.rows else None
@@ -534,6 +535,16 @@ def _deliver_pending_conversions():
         ).fetchall()
         for row in rows:
             now = int(time.time())
+            # Reserve the row before making an external call. A process that
+            # exits mid-send releases the reservation when the lease expires.
+            lease_until = now + 120
+            claim = conn.execute(
+                "UPDATE capi_outbox SET next_attempt = ? WHERE join_id = ? AND next_attempt <= ?",
+                (lease_until, row["join_id"], now),
+            )
+            conn.commit()
+            if claim.rowcount != 1:
+                continue
             expired = now - row["event_time"] >= 24 * 60 * 60
             sent = not expired and _send_capi_join_event(
                 dict(row), row["user_id"], row["event_time"], "santosh_" + row["click_id"],
@@ -642,6 +653,7 @@ def process_chat_member_update(update, channel_id):
 
 
 def _poll_loop():
+    global _last_successful_poll
     channel_id = None
     offset = None
     backoff = 5
@@ -666,6 +678,7 @@ def _poll_loop():
                 elif "chat_member" in update:
                     process_chat_member_update(update, channel_id)
                 offset = update["update_id"] + 1
+            _last_successful_poll = time.monotonic()
             backoff = 5
         except Exception:
             logging.exception("Join poller error; retrying in %ss", backoff)
@@ -674,6 +687,7 @@ def _poll_loop():
 
 
 _poller_started = False
+_last_successful_poll = None
 
 
 def _maybe_start_poller():
@@ -736,11 +750,15 @@ def _live_members():
 
 @app.route("/health")
 def health():
+    poll_age = None if _last_successful_poll is None else int(time.monotonic() - _last_successful_poll)
     return jsonify(
         {
             "ok": True,
             "channel": TARGET_CHANNEL or None,
             "poller": "running" if _poller_started else "disabled",
+            "telegram_poll_age_seconds": poll_age,
+            "telegram_poll_fresh": poll_age is not None and poll_age <= 120,
+            "capi_configured": bool(META_PIXEL_ID and META_CAPI_TOKEN),
         }
     )
 
