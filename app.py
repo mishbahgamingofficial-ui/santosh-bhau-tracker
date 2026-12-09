@@ -85,9 +85,23 @@ from flask import Flask, g, jsonify, request
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
+# CORS: the landing page (sigmahub.site) calls /track-click from the
+# visitor's browser with a JSON POST, so the browser sends a preflight
+# OPTIONS first. Without Access-Control-Allow-Origin the browser blocks
+# the POST and the page falls back to the static invite link — every
+# click is then unattributed (all joins show as "organic", campaign
+# joins stay 0). These endpoints are public by design (/api/stats is
+# read by the poller with no auth), so allowing any origin is safe.
+@app.after_request
+def _add_cors_headers(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
 TZ = ZoneInfo("Asia/Kolkata")
 FALLBACK_INVITE_URL = os.environ.get(
-    "FALLBACK_INVITE_URL", "https://t.me/+IYS6w4NAblNmYTM1"
+    "FALLBACK_INVITE_URL", "https://t.me/+pem1rOyBwaE2ZGM1"
 ).strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "").strip()

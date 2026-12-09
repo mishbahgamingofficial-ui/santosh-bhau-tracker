@@ -14,7 +14,7 @@ services:
       - key: TARGET_CHANNEL
         sync: false
       - key: FALLBACK_INVITE_URL
-        value: https://t.me/+IYS6w4NAblNmYTM1
+        value: https://t.me/+pem1rOyBwaE2ZGM1
       - key: WELCOME_TEXT
         sync: false
       - key: META_PIXEL_ID

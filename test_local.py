@@ -159,6 +159,36 @@ st, r = http("GET", "/members")
 check("GET /members cached (1 API call for 2 hits)",
       CALLS["getChatMemberCount"] == 1, str(CALLS))
 
+print("== CORS (landing page calls /track-click from the browser) ==")
+
+
+def http_raw(method, path, body=None, headers=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers=headers or {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+st, hdrs, _ = http_raw("OPTIONS", "/track-click", headers={
+    "Origin": "https://sigmahub.site",
+    "Access-Control-Request-Method": "POST",
+    "Access-Control-Request-Headers": "content-type",
+})
+check("OPTIONS preflight /track-click 200", st == 200, f"status={st}")
+check("preflight allows origin *",
+      hdrs.get("Access-Control-Allow-Origin") == "*", str(hdrs))
+check("preflight allows POST",
+      "POST" in (hdrs.get("Access-Control-Allow-Methods") or ""), str(hdrs))
+check("preflight allows content-type header",
+      "Content-Type" in (hdrs.get("Access-Control-Allow-Headers") or ""),
+      str(hdrs))
+
 st, r = http("POST", "/track-click", {
     "utm_campaign": "camp-a", "utm_content": "ad-1",
     "fbp": "fb.1.aaa", "fbc": "fb.1.bbb",
@@ -313,6 +343,16 @@ res = tracker.process_chat_member_update(
 check("update for other channel ignored", res is None, str(res))
 st, r = http("GET", "/api/stats")
 check("total_joins still 3 after wrong-channel update", r.get("total_joins") == 3, str(r))
+
+# POST response itself must also carry the CORS header (the browser
+# checks it on the actual response, not just the preflight).
+st, hdrs, _ = http_raw("POST", "/track-click",
+                       {"utm_campaign": "cors-test", "utm_content": "ad-1"},
+                       headers={"Content-Type": "application/json",
+                                "Origin": "https://sigmahub.site"})
+check("POST /track-click 200 (CORS check)", st == 200, f"status={st}")
+check("POST /track-click response allows origin *",
+      hdrs.get("Access-Control-Allow-Origin") == "*", str(hdrs))
 
 print("== poller end-to-end (real poller.py vs live /api/stats) ==")
 POLLER = os.path.join(
