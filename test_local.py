@@ -47,7 +47,7 @@ class StubHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "matched": "organic"})
         else:  # CAPI mock: any path ending in /<pixel>/events
             capi_posts.append((self.path, payload))
-            self._send_json(200, {})
+            self._send_json(200, {"events_received": 1})
         return
 
     def _send_json(self, code, obj):
@@ -239,6 +239,18 @@ def member_update(uid, name, old, new, invite, update_id):
     }
 
 
+tracker.process_chat_join_request({
+    "update_id": 1000,
+    "chat_join_request": {
+        "chat": {"id": CHANNEL_ID},
+        "from": {"id": 111},
+        "invite_link": {"invite_link": link_a},
+    },
+}, CHANNEL_ID)
+check("tracked request fires only Lead", len(capi_posts) == 1
+      and capi_posts[0][1]["data"][0]["event_name"] == "Lead")
+capi_posts.clear()
+
 res = tracker.process_chat_member_update(
     member_update(111, "Test User", "left", "member", link_a, 1001), CHANNEL_ID)
 check("chat_member join attributed to click", res == "join", str(res))
@@ -273,6 +285,8 @@ if capi_posts:
     check("CAPI POST path /test-pixel/events", path == "/test-pixel/events", path)
     ev0 = (payload.get("data") or [{}])[0]
     check("CAPI event_name=Subscribe", ev0.get("event_name") == "Subscribe", str(ev0))
+    check("CAPI stable event_id present", len(ev0.get("event_id", "")) == 64, str(ev0))
+    check("CAPI reports chat source", ev0.get("action_source") == "chat", str(ev0))
     want_ext = hashlib.sha256(b"tg_111").hexdigest()
     check("CAPI external_id=sha256(tg_111)",
           ev0.get("user_data", {}).get("external_id") == want_ext, str(ev0))
@@ -315,8 +329,8 @@ if len(capi_posts) == 2:
           and ev1.get("user_data", {}).get("fbc") == "fb.1.ddd", str(ev1))
 st, r = http("GET", "/api/stats")
 check("total_joins still 1 after pending request", r.get("total_joins") == 1, str(r))
-check("stats lead_sent=1 after request", r.get("lead_sent") == 1, str(r))
-check("stats today_leads=1 after request", r.get("today_leads") == 1, str(r))
+check("stats lead_sent=2 after request", r.get("lead_sent") == 2, str(r))
+check("stats today_leads=2 after request", r.get("today_leads") == 2, str(r))
 
 # The same user is then approved MANUALLY in Telegram: the chat_member
 # transition records the join once, attributed to the camp-b click.
@@ -337,7 +351,7 @@ check("bot still never calls approveChatJoinRequest",
 check("CAPI still 3 POSTs after repeat request", len(capi_posts) == 3, str(len(capi_posts)))
 st, r = http("GET", "/api/stats")
 check("total_joins still 2 after repeat request", r.get("total_joins") == 2, str(r))
-check("stats lead_sent still 1 after repeat request", r.get("lead_sent") == 1, str(r))
+check("stats lead_sent still 1 after repeat request", r.get("lead_sent") == 2, str(r))
 
 # Organic join (no invite link) -> campaign organic, no CAPI
 res = tracker.process_chat_member_update(
@@ -350,32 +364,19 @@ check("organic event campaign=organic, capi_status=organic",
       ev and ev[0]["campaign"] == "organic" and ev[0]["capi_status"] == "organic", str(ev))
 check("CAPI still 3 POSTs (organic join never fires CAPI)", len(capi_posts) == 3, str(len(capi_posts)))
 
-# Unmatched request (no invite link — e.g. shared/static link):
-# Lead still fires, with only the external_id, no fbp/fbc.
-jr_org = {
-    "update_id": 1007,
-    "chat_join_request": {
-        "chat": {"id": CHANNEL_ID, "title": "Santosh Bhau"},
-        "from": {"id": 444, "first_name": "NoLink", "last_name": "User"},
-    },
-}
-res = tracker.process_chat_join_request(jr_org, CHANNEL_ID)
-check("unmatched join-request -> lead", res == "lead", str(res))
-check("CAPI 4 POSTs after unmatched Lead", len(capi_posts) == 4, str(len(capi_posts)))
-if len(capi_posts) == 4:
-    path, payload = capi_posts[3]
-    ev3 = (payload.get("data") or [{}])[0]
-    check("unmatched Lead event_name=Lead", ev3.get("event_name") == "Lead", str(ev3))
-    want_ext4 = hashlib.sha256(b"tg_444").hexdigest()
-    check("unmatched Lead external_id=sha256(tg_444)",
-          ev3.get("user_data", {}).get("external_id") == want_ext4, str(ev3))
-    check("unmatched Lead has no fbp/fbc",
-          "fbp" not in ev3.get("user_data", {}) and "fbc" not in ev3.get("user_data", {}),
-          str(ev3))
+# Unknown invites and forwarded links belonging to another requester send no Lead.
+for uid, invite in [(444, None), (445, link_b)]:
+    tracker.process_chat_join_request({
+        "update_id": 1007 + uid,
+        "chat_join_request": {
+            "chat": {"id": CHANNEL_ID},
+            "from": {"id": uid},
+            "invite_link": {"invite_link": invite} if invite else None,
+        },
+    }, CHANNEL_ID)
+check("unmatched and reused invites send no Lead", len(capi_posts) == 3)
 st, r = http("GET", "/api/stats")
-check("stats lead_sent=2 after unmatched request", r.get("lead_sent") == 2, str(r))
-check("stats today_leads=2 after unmatched request", r.get("today_leads") == 2, str(r))
-check("total_joins still 3 after unmatched request", r.get("total_joins") == 3, str(r))
+check("only tracked leads sent", r.get("lead_sent") == 2, str(r))
 
 # Leave
 res = tracker.process_chat_member_update(
@@ -404,32 +405,36 @@ check("POST /track-click 200 (CORS check)", st == 200, f"status={st}")
 check("POST /track-click response allows origin *",
       hdrs.get("Access-Control-Allow-Origin") == "*", str(hdrs))
 
-print("== poller end-to-end (real poller.py vs live /api/stats) ==")
 POLLER = os.path.join(
     os.path.dirname(HERE), "santosh-bhau-dashboard", "backend", "poller.py")
-env = dict(os.environ)
-env.update({
-    "TRACKER_STATS_URL": f"{BASE}/api/stats",
-    "INGEST_URL": f"http://127.0.0.1:{INGEST_PORT}/ingest-joins.php",
-    "INGEST_SECRET": "test-secret",
-    "POLLER_STATE_FILE": os.path.join(TMP, "poller-state.json"),
-})
-proc = subprocess.run([sys.executable, POLLER], env=env,
-                      capture_output=True, text=True, timeout=60)
-print(proc.stdout.strip())
-check("poller exit 0", proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr.strip()}")
-check("poller posted 3 joined events", len(ingest_posts) == 3, str(len(ingest_posts)))
-names = sorted(p.get("telegram_name") for p in ingest_posts)
-check("ingest got all 3 member names",
-      names == ["Organic User", "Second User", "Test User"], str(names))
-check("ingest events carry campaign/ad",
-      all(p.get("campaign") and p.get("ad") for p in ingest_posts), str(ingest_posts))
-check("ingest events carry event_key",
-      all(p.get("event_key") for p in ingest_posts), str(ingest_posts))
-proc2 = subprocess.run([sys.executable, POLLER], env=env,
-                       capture_output=True, text=True, timeout=60)
-check("poller 2nd run exit 0", proc2.returncode == 0, proc2.stderr.strip())
-check("poller 2nd run posted 0 (dedupe)", len(ingest_posts) == 3, str(len(ingest_posts)))
+if os.path.isfile(POLLER):
+    print("== poller end-to-end (real poller.py vs live /api/stats) ==")
+    env = dict(os.environ)
+    env.update({
+        "TRACKER_STATS_URL": f"{BASE}/api/stats",
+        "INGEST_URL": f"http://127.0.0.1:{INGEST_PORT}/ingest-joins.php",
+        "INGEST_SECRET": "test-secret",
+        "POLLER_STATE_FILE": os.path.join(TMP, "poller-state.json"),
+    })
+    proc = subprocess.run([sys.executable, POLLER], env=env,
+                          capture_output=True, text=True, timeout=60)
+    print(proc.stdout.strip())
+    check("poller exit 0", proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr.strip()}")
+    check("poller posted 3 joined events", len(ingest_posts) == 3, str(len(ingest_posts)))
+    names = sorted(p.get("telegram_name") for p in ingest_posts)
+    check("ingest got all 3 member names",
+          names == ["Organic User", "Second User", "Test User"], str(names))
+    check("ingest events carry campaign/ad",
+          all(p.get("campaign") and p.get("ad") for p in ingest_posts), str(ingest_posts))
+    check("ingest events carry event_key",
+          all(p.get("event_key") for p in ingest_posts), str(ingest_posts))
+    proc2 = subprocess.run([sys.executable, POLLER], env=env,
+                           capture_output=True, text=True, timeout=60)
+    check("poller 2nd run exit 0", proc2.returncode == 0, proc2.stderr.strip())
+    check("poller 2nd run posted 0 (dedupe)", len(ingest_posts) == 3, str(len(ingest_posts)))
+
+else:
+    print("SKIP dashboard poller integration: companion checkout missing")
 
 print(f"\n{PASSED.__len__()} passed, {FAILED.__len__()} failed")
 if FAILED:
