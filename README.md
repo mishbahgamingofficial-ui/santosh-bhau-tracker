@@ -29,9 +29,9 @@ contract — but a plain Bot API bot, not a Telethon userbot.
   moment it arrives (default `Lead`, via `META_LEAD_EVENT_NAME`):
   the request's invite link is matched to the click that issued
   it, and the Lead carries that click's fbp/fbc; a request via a
-  shared/static link has no click, so its Lead carries only the
-  external_id. One Lead per user per day. `Subscribe` stays
-  reserved for the actual join after manual approval.
+  shared/static link is counted in request statistics without CAPI.
+  One Lead per user per day. A paid join must include the same invite
+  and Telegram member as the stored request.
 
 ## Routes
 
