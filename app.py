@@ -35,10 +35,7 @@ How it works
   (default event name "Lead"): the request's invite link is matched
   to the click that issued it, and the Lead carries that click's
   fbp/fbc plus external_id SHA-256 of "tg_<user_id>". A request via
-  a shared/static link has no click to match, so its Lead carries
-  only the external_id. "Subscribe" stays reserved for the actual
-  join after manual approval, so requests that never become members
-  never pollute Subscribe optimisation. One Lead per user per day.
+  a shared/static link is recorded without sending CAPI.
   Both are EMPTY by default; nothing is sent until the agency
   account's Pixel/CAPI are configured.
 
@@ -301,14 +298,10 @@ def _member_name(user):
 # ---------------------------------------------------------------------------
 
 
-def _send_capi_event(click, user_id, event_name):
+def _send_capi_event(click, user_id, event_name, event_time, phase):
     """Send one CAPI server event. Returns True/False.
 
-    click is a dict-like row with fbp/fbc/campaign/ad; an empty dict
-    sends only the external_id (used for requests with no matched
-    click). external_id is SHA-256 of "tg_<user_id>" (same as
-    msgbhejo) — a matching/dedup aid for Meta, not a real identity:
-    we hold no email or phone.
+    The click must belong to a locally issued tracked invite.
     """
     if not META_PIXEL_ID or not META_CAPI_TOKEN:
         return False
@@ -318,13 +311,16 @@ def _send_capi_event(click, user_id, event_name):
         user_data["fbp"] = click["fbp"]
     if click.get("fbc"):
         user_data["fbc"] = click["fbc"]
+    event_id = hashlib.sha256(
+        f"telegram:{phase}:{click['invite_link']}:{user_id}".encode("utf-8")
+    ).hexdigest()
     body = {
         "data": [
             {
                 "event_name": event_name,
-                "event_time": int(time.time()),
-                "action_source": "website",
-                "event_source_url": FALLBACK_INVITE_URL,
+                "event_time": event_time,
+                "event_id": event_id,
+                "action_source": "chat",
                 "user_data": user_data,
             }
         ],
@@ -337,7 +333,10 @@ def _send_capi_event(click, user_id, event_name):
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            resp.read()
+            result = json.load(resp)
+        if result.get("events_received") != 1:
+            logging.warning("Conversions API did not acknowledge %s", event_name)
+            return False
         logging.info("Conversions API: %s sent for pixel %s", event_name, META_PIXEL_ID)
         return True
     except urllib.error.HTTPError as exc:
@@ -361,14 +360,14 @@ def _send_capi_event(click, user_id, event_name):
         return False
 
 
-def _send_capi_join_event(click, user_id):
+def _send_capi_join_event(click, user_id, event_time):
     """Send the CAPI event for a matched join (META_EVENT_NAME)."""
-    return _send_capi_event(click, user_id, META_EVENT_NAME)
+    return _send_capi_event(click, user_id, META_EVENT_NAME, event_time, "join")
 
 
-def _send_capi_lead_event(click, user_id):
+def _send_capi_lead_event(click, user_id, event_time):
     """Send the CAPI event for a join request (META_LEAD_EVENT_NAME)."""
-    return _send_capi_event(click, user_id, META_LEAD_EVENT_NAME)
+    return _send_capi_event(click, user_id, META_LEAD_EVENT_NAME, event_time, "request")
 
 
 # ---------------------------------------------------------------------------
@@ -376,27 +375,23 @@ def _send_capi_lead_event(click, user_id):
 # ---------------------------------------------------------------------------
 
 
-def _record_join(conn, user_id, member_name, invite_link, update_id):
-    """Persist one join. Returns 'join', 'duplicate', or None on error.
-
-    Attribution: an invite_link that matches a UNIQUE click link
-    (is_unique_link=1) attributes the join to that click's campaign/ad
-    and marks the click joined. Anything else is organic. One join per
-    user per day (UNIQUE user_id/day/event), so a repeated update for
-    the same person counts once, not twice.
-    """
-    ts = _ts()
-    day = _today()
-    when = _time()
+def _record_join(conn, user_id, member_name, invite_link, update_id, event_time):
+    """Count membership and attribute only a confirmed invite/request pair."""
+    occurred = datetime.fromtimestamp(event_time, TZ)
+    ts = occurred.strftime("%Y-%m-%d %H:%M:%S")
+    day, when = ts.split()
+    conn.execute("BEGIN IMMEDIATE")
     click = None
     if invite_link:
-        row = conn.execute(
-            "SELECT * FROM clicks WHERE invite_link = ? AND is_unique_link = 1 "
-            "AND joined = 0 ORDER BY id DESC LIMIT 1",
-            (invite_link,),
+        click = conn.execute(
+            "SELECT c.* FROM clicks c JOIN request_events r "
+            "ON r.click_id = c.click_id AND r.invite_link = c.invite_link "
+            "WHERE c.invite_link = ? AND c.is_unique_link = 1 AND c.joined = 0 "
+            "AND r.user_id = ? AND r.ts <= ? "
+            "AND r.id = (SELECT MIN(owner.id) FROM request_events owner "
+            "WHERE owner.click_id = c.click_id)",
+            (invite_link, user_id, ts),
         ).fetchone()
-        if row is not None:
-            click = row
     campaign = click["campaign"] if click is not None else "organic"
     ad = click["ad"] if click is not None else "direct"
     capi_status = "pending" if click is not None else "organic"
@@ -411,6 +406,11 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
                 capi_status, update_id,
             ),
         )
+        if click is not None:
+            conn.execute(
+                "UPDATE clicks SET joined = 1, joined_at = ? WHERE click_id = ?",
+                (ts, click["click_id"]),
+            )
         conn.commit()
     except sqlite3.IntegrityError:
         # Same user already recorded a join today (e.g. a repeated
@@ -418,13 +418,7 @@ def _record_join(conn, user_id, member_name, invite_link, update_id):
         conn.rollback()
         return "duplicate"
     if click is not None:
-        conn.execute(
-            "UPDATE clicks SET joined = 1, joined_at = ? WHERE click_id = ?",
-            (ts, click["click_id"]),
-        )
-        conn.commit()
-        # CAPI fires only for matched joins, once, after the join is stored.
-        sent = _send_capi_join_event(dict(click), user_id)
+        sent = _send_capi_join_event(dict(click), user_id, event_time)
         status = "sent" if sent else "failed"
         conn.execute(
             "UPDATE clicks SET capi_status = ? WHERE click_id = ?",
@@ -459,41 +453,32 @@ def _record_leave(conn, user_id, member_name, invite_link, update_id):
         return "duplicate"
 
 
-def _record_request_lead(conn, user_id, member_name, invite_link, update_id):
-    """Persist one join-request Lead and fire the CAPI Lead event.
-
-    Attribution: the request's invite_link is matched to the UNIQUE
-    click link that issued it (same match as a join, but without the
-    joined=0 filter — a re-request after a leave still belongs to
-    that click). A request via any other link is organic and its Lead
-    carries only the external_id. One Lead per user per day, so a
-    repeat request the same day is a duplicate, not a second event.
-    Returns 'lead' or 'duplicate'. Never records a join and never
-    approves anything.
-    """
-    ts = _ts()
-    day = _today()
-    when = _time()
+def _record_request_lead(conn, user_id, member_name, invite_link, update_id, event_time):
+    """Record the request and send Lead only for a locally owned invite."""
+    occurred = datetime.fromtimestamp(event_time, TZ)
+    ts = occurred.strftime("%Y-%m-%d %H:%M:%S")
+    day, when = ts.split()
+    conn.execute("BEGIN IMMEDIATE")
     click = None
     if invite_link:
-        row = conn.execute(
-            "SELECT * FROM clicks WHERE invite_link = ? AND is_unique_link = 1 "
-            "ORDER BY id DESC LIMIT 1",
+        click = conn.execute(
+            "SELECT c.* FROM clicks c WHERE c.invite_link = ? "
+            "AND c.is_unique_link = 1 AND c.joined = 0 "
+            "AND NOT EXISTS (SELECT 1 FROM request_events r WHERE r.click_id = c.click_id) "
+            "ORDER BY c.id DESC LIMIT 1",
             (invite_link,),
         ).fetchone()
-        if row is not None:
-            click = row
     campaign = click["campaign"] if click is not None else "organic"
     ad = click["ad"] if click is not None else "direct"
     try:
         cur = conn.execute(
             "INSERT INTO request_events (ts, day, time, user_id, member_name, "
             "campaign, ad, invite_link, click_id, capi_status, update_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 ts, day, when, user_id, member_name, campaign, ad,
                 invite_link or "", click["click_id"] if click else None,
-                update_id,
+                "pending" if click is not None else "organic", update_id,
             ),
         )
         conn.commit()
@@ -501,14 +486,12 @@ def _record_request_lead(conn, user_id, member_name, invite_link, update_id):
         # Same user already requested today — no second Lead.
         conn.rollback()
         return "duplicate"
-    # CAPI Lead fires for every first request of the day, matched or
-    # not. The send never raises and never blocks the record: a
-    # failure is logged and the row is marked 'failed'.
-    configured = bool(META_PIXEL_ID and META_CAPI_TOKEN)
-    if not configured:
+    if click is None:
+        return "lead"
+    if not META_PIXEL_ID or not META_CAPI_TOKEN:
         status = "skipped"
     else:
-        sent = _send_capi_lead_event(dict(click) if click is not None else {}, user_id)
+        sent = _send_capi_lead_event(dict(click), user_id, event_time)
         status = "sent" if sent else "failed"
     conn.execute(
         "UPDATE request_events SET capi_status = ? WHERE id = ?",
@@ -549,7 +532,8 @@ def process_chat_join_request(update, channel_id):
     conn = _db_conn()
     try:
         return _record_request_lead(
-            conn, user_id, _member_name(user), invite, update.get("update_id")
+            conn, user_id, _member_name(user), invite, update.get("update_id"),
+            jr.get("date") or int(time.time())
         )
     finally:
         conn.close()
@@ -582,7 +566,8 @@ def process_chat_member_update(update, channel_id):
     try:
         if new in ("member", "administrator", "creator") and old in ("left", "kicked"):
             return _record_join(
-                conn, user_id, _member_name(user), invite, update_id
+                conn, user_id, _member_name(user), invite, update_id,
+                cm.get("date") or int(time.time())
             )
         if new in ("left", "kicked") and old in (
             "member", "administrator", "creator", "restricted",
